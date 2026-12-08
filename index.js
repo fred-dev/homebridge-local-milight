@@ -1,4 +1,27 @@
+const fs = require('fs');
+const path = require('path');
 const { MilightController, commandsV6 } = require('node-milight-promise');
+
+// HomeKit sends Hue as a float 0-360 (HSV degrees, red = 0) and Saturation as 0-100.
+// The v6 iBox takes a single byte 0-255 on its own colour wheel, which is NOT a linear
+// rescale of the HSV circle (green and blue sit much further round than 120/240 * 255/360).
+// Anchors: [HSV degrees, MiLight v6 byte], from the LimitlessLED v6 protocol table
+// (FF red, 1E orange, 3B yellow, 54 lime, 7A green, 85 aqua, BA blue, D9 lavender).
+// Interpolated piecewise-linearly; override per platform with `hueCalibration`.
+const DEFAULT_HUE_CALIBRATION = [
+  [0, 0x00],   // red
+  [30, 0x1E],  // orange
+  [60, 0x3B],  // yellow
+  [90, 0x54],  // lime
+  [120, 0x7A], // green
+  [180, 0x85], // aqua
+  [240, 0xBA], // blue
+  [270, 0xD9], // lavender / violet
+  [360, 0x100] // red again (wraps to 0)
+];
+
+const WHITE_SATURATION_THRESHOLD = 10;
+const COLOR_SEND_DELAY_MS = 60; // Home sends Hue and Saturation back to back: send them as one update
 
 const controllers = {};
 
@@ -26,15 +49,80 @@ function sendWithRetry(controller, log, name, commands, retries = 3) {
   return tryOnce();
 }
 
-function MiLightAccessory(log, api, bridgeIp, zoneConfig) {
+function normaliseCalibration(table) {
+  if (!Array.isArray(table) || table.length < 2) return DEFAULT_HUE_CALIBRATION;
+  const pts = table
+    .map((p) => (Array.isArray(p) ? [Number(p[0]), Number(p[1])] : [Number(p.hue), Number(p.milight)]))
+    .filter(([h, m]) => Number.isFinite(h) && Number.isFinite(m))
+    .sort((a, b) => a[0] - b[0]);
+  if (pts.length < 2) return DEFAULT_HUE_CALIBRATION;
+  // Make sure the table spans the whole circle so every hue interpolates.
+  if (pts[0][0] > 0) pts.unshift([pts[pts.length - 1][0] - 360, pts[pts.length - 1][1] - 256]);
+  if (pts[pts.length - 1][0] < 360) pts.push([pts[0][0] + 360, pts[0][1] + 256]);
+  return pts;
+}
+
+// HomeKit hue (0-360 float) -> MiLight wheel byte (0-255 int).
+function homekitHueToMilight(hue, calibration, offsetDegrees = 0) {
+  const h = (((Number(hue) + offsetDegrees) % 360) + 360) % 360;
+  for (let i = 0; i < calibration.length - 1; i++) {
+    const [h0, m0] = calibration[i];
+    const [h1, m1] = calibration[i + 1];
+    if (h >= h0 && h <= h1) {
+      const t = h1 === h0 ? 0 : (h - h0) / (h1 - h0);
+      return ((Math.round(m0 + t * (m1 - m0)) % 256) + 256) % 256;
+    }
+  }
+  return Math.round((h / 360) * 255);
+}
+
+// Last state per zone, kept on disk so HomeKit shows the real colour after a restart/reboot.
+function StateStore(file, log) {
+  this.file = file;
+  this.log = log;
+  this.data = {};
+  this.timer = null;
+  try {
+    this.data = JSON.parse(fs.readFileSync(file, 'utf8')) || {};
+  } catch (err) {
+    if (err.code !== 'ENOENT') log.warn(`Could not read ${file}: ${err.message}`);
+  }
+}
+
+StateStore.prototype.get = function (key) {
+  return this.data[key];
+};
+
+StateStore.prototype.set = function (key, value) {
+  this.data[key] = value;
+  clearTimeout(this.timer);
+  this.timer = setTimeout(() => {
+    const tmp = `${this.file}.tmp`;
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2));
+      fs.renameSync(tmp, this.file);
+    } catch (err) {
+      this.log.warn(`Could not save ${this.file}: ${err.message}`);
+    }
+  }, 500);
+};
+
+function MiLightAccessory(log, api, bridgeIp, zoneConfig, platformConfig, store) {
   this.log = log;
   this.api = api;
   this.name = zoneConfig.name;
   this.zone = zoneConfig.zone;
   this.isBridgeLight = this.zone === 0;
   this.controller = getController(bridgeIp);
+  this.store = store;
+  this.storeKey = `${bridgeIp}#${this.zone}`;
+  this.calibration = normaliseCalibration(zoneConfig.hueCalibration || platformConfig.hueCalibration);
+  this.hueOffset = Number(zoneConfig.hueOffset) || 0;
+  this.colorTimer = null;
 
-  this.state = { on: false, brightness: 100, hue: 0, saturation: 100 };
+  const saved = store.get(this.storeKey) || {};
+  this.state = Object.assign({ on: false, brightness: 100, hue: 0, saturation: 100 }, saved);
+  if (zoneConfig.forceOffOnStartup) this.state.on = false;
 
   const { Service, Characteristic } = api.hap;
   this.service = new Service.Lightbulb(this.name);
@@ -42,46 +130,35 @@ function MiLightAccessory(log, api, bridgeIp, zoneConfig) {
   this.service.getCharacteristic(Characteristic.On)
     .onGet(() => this.state.on)
     .onSet((value) => {
-      this.state.on = value;
+      this.setState({ on: !!value });
       const cmd = this.isBridgeLight
         ? (value ? commandsV6.bridge.on() : commandsV6.bridge.off())
         : (value ? commandsV6.fullColor.on(this.zone) : commandsV6.fullColor.off(this.zone));
-      sendWithRetry(this.controller, this.log, this.name, cmd)
-        .catch((err) => this.log.error(`[${this.name}] on/off error: ${err}`));
+      this.send(cmd, 'on/off');
     });
 
   this.service.getCharacteristic(Characteristic.Brightness)
     .onGet(() => this.state.brightness)
     .onSet((value) => {
-      this.state.brightness = value;
+      this.setState({ brightness: value });
       const cmd = this.isBridgeLight
         ? commandsV6.bridge.brightness(value)
         : commandsV6.fullColor.brightness(this.zone, value);
-      sendWithRetry(this.controller, this.log, this.name, cmd)
-        .catch((err) => this.log.error(`[${this.name}] brightness error: ${err}`));
+      this.send(cmd, 'brightness');
     });
 
   this.service.getCharacteristic(Characteristic.Hue)
     .onGet(() => this.state.hue)
     .onSet((value) => {
-      this.state.hue = value;
-      const milightHue = Math.round((value / 360) * 255);
-      const cmd = this.isBridgeLight
-        ? commandsV6.bridge.hue(milightHue)
-        : commandsV6.fullColor.hue(this.zone, milightHue);
-      sendWithRetry(this.controller, this.log, this.name, cmd)
-        .catch((err) => this.log.error(`[${this.name}] hue error: ${err}`));
+      this.setState({ hue: value });
+      this.scheduleColor();
     });
 
   this.service.getCharacteristic(Characteristic.Saturation)
     .onGet(() => this.state.saturation)
     .onSet((value) => {
-      this.state.saturation = value;
-      if (value < 10) {
-        const cmd = this.isBridgeLight ? commandsV6.bridge.whiteMode() : commandsV6.fullColor.whiteMode(this.zone);
-        sendWithRetry(this.controller, this.log, this.name, cmd)
-          .catch((err) => this.log.error(`[${this.name}] white mode error: ${err}`));
-      }
+      this.setState({ saturation: value });
+      this.scheduleColor();
     });
 
   this.informationService = new Service.AccessoryInformation()
@@ -98,6 +175,42 @@ function MiLightAccessory(log, api, bridgeIp, zoneConfig) {
   }
 }
 
+MiLightAccessory.prototype.setState = function (patch) {
+  Object.assign(this.state, patch);
+  this.store.set(this.storeKey, this.state);
+};
+
+MiLightAccessory.prototype.send = function (cmd, what) {
+  sendWithRetry(this.controller, this.log, this.name, cmd)
+    .catch((err) => this.log.error(`[${this.name}] ${what} error: ${err}`));
+};
+
+MiLightAccessory.prototype.scheduleColor = function () {
+  clearTimeout(this.colorTimer);
+  this.colorTimer = setTimeout(() => this.applyColor(), COLOR_SEND_DELAY_MS);
+};
+
+MiLightAccessory.prototype.applyColor = function () {
+  const { hue, saturation } = this.state;
+  if (saturation < WHITE_SATURATION_THRESHOLD) {
+    this.log.debug(`[${this.name}] saturation ${saturation} -> white mode`);
+    this.send(this.isBridgeLight ? commandsV6.bridge.whiteMode() : commandsV6.fullColor.whiteMode(this.zone), 'white mode');
+    return;
+  }
+  const milightHue = homekitHueToMilight(hue, this.calibration, this.hueOffset);
+  this.log.debug(`[${this.name}] hue ${hue} sat ${saturation} -> milight hue ${milightHue}`);
+  if (this.isBridgeLight) {
+    // The bridge's own LED has no saturation control.
+    this.send(commandsV6.bridge.hue(milightHue), 'hue');
+  } else {
+    // The hue command also takes the bulb out of white mode. invertValue=true: 100 = fully saturated.
+    this.send([
+      commandsV6.fullColor.hue(this.zone, milightHue),
+      commandsV6.fullColor.saturation(this.zone, Math.round(saturation), true)
+    ], 'colour');
+  }
+};
+
 MiLightAccessory.prototype.getServices = function () {
   return [this.informationService, this.service];
 };
@@ -111,8 +224,9 @@ function MiLightPlatform(log, config, api) {
 MiLightPlatform.prototype.accessories = function (callback) {
   const bridgeIp = this.config.bridgeIp;
   const zoneConfigs = this.config.zones || [];
+  const store = new StateStore(path.join(this.api.user.storagePath(), 'milight-local-state.json'), this.log);
   const accessories = zoneConfigs.map(
-    (zoneConfig) => new MiLightAccessory(this.log, this.api, bridgeIp, zoneConfig)
+    (zoneConfig) => new MiLightAccessory(this.log, this.api, bridgeIp, zoneConfig, this.config, store)
   );
 
   callback(accessories);
@@ -121,3 +235,7 @@ MiLightPlatform.prototype.accessories = function (callback) {
 module.exports = (api) => {
   api.registerPlatform('homebridge-local-milight', 'LocalMilight', MiLightPlatform);
 };
+
+module.exports.homekitHueToMilight = homekitHueToMilight;
+module.exports.normaliseCalibration = normaliseCalibration;
+module.exports.DEFAULT_HUE_CALIBRATION = DEFAULT_HUE_CALIBRATION;
