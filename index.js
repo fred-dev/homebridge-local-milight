@@ -4,19 +4,22 @@ const { MilightController, commandsV6 } = require('node-milight-promise');
 
 // HomeKit sends Hue as a float 0-360 (HSV degrees, red = 0) and Saturation as 0-100.
 // The v6 iBox takes a single byte 0-255 on its own colour wheel, which is NOT a linear
-// rescale of the HSV circle (green and blue sit much further round than 120/240 * 255/360).
-// Anchors: [HSV degrees, MiLight v6 byte], from the LimitlessLED v6 protocol table
-// (FF red, 1E orange, 3B yellow, 54 lime, 7A green, 85 aqua, BA blue, D9 lavender).
-// Interpolated piecewise-linearly; override per platform with `hueCalibration`.
+// rescale of the HSV circle and is badly skewed on these bulbs: green occupies only a
+// narrow band (~0x50-0x5f) and everything from ~0x67 up already reads as blue.
+// Anchors: [HSV degrees, MiLight v6 byte], MEASURED by eye by sweeping the actual bulb
+// (tools/sweep.js) at full saturation and naming each colour. NOTE: the official MiLight
+// app's own "green" preset (byte 0x67) looks blue on this hardware, so the app values are
+// NOT used - these are the observed colours. Override per platform/zone with `hueCalibration`.
 const DEFAULT_HUE_CALIBRATION = [
-  [0, 0x00],   // red
-  [30, 0x1E],  // orange
-  [60, 0x3B],  // yellow
-  [90, 0x54],  // lime
-  [120, 0x7A], // green
-  [180, 0x85], // aqua
-  [240, 0xBA], // blue
-  [270, 0xD9], // lavender / violet
+  [0, 0x00],   // red    (byte 0x00/0xFA = reddest the bulb reaches, a touch pink)
+  [30, 0x1E],  // orange (byte 0x1E = 30)
+  [60, 0x30],  // yellow (weak; sits just before green)
+  [90, 0x4E],  // yellow-green
+  [120, 0x58], // green  (byte ~0x50-0x5F = the strong green band)
+  [150, 0x62], // green, edge
+  [180, 0x6C], // cyan edge -> starts going blue (no true cyan on this hardware)
+  [240, 0xB3], // blue   (byte 0xB3 = 179, the saturated blue)
+  [300, 0xD2], // magenta/purple (byte ~0xCF-0xE6 = pinky purple)
   [360, 0x100] // red again (wraps to 0)
 ];
 
